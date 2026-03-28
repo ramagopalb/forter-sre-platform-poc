@@ -1,0 +1,136 @@
+---
+# Runbook Automation — Forter SRE Platform POC
+# Defines automated remediation procedures for common incidents.
+
+version: "1.0"
+service: forter-platform
+
+runbooks:
+  - id: RB-001
+    name: High CPU Alert — Kubernetes Pod
+    trigger:
+      alert_name: KubernetesPodCPUHigh
+      condition: "cpu_usage > 85% for 5m"
+      severity: P3
+    steps:
+      - action: check_hpa
+        description: "Verify HPA (HorizontalPodAutoscaler) is configured and check current replica count"
+        command: "kubectl get hpa -n {{ namespace }} {{ deployment }}"
+      - action: describe_pod
+        description: "Describe the affected pod to surface resource limits and recent events"
+        command: "kubectl describe pod {{ pod_name }} -n {{ namespace }}"
+      - action: check_node_pressure
+        description: "Check if the node is under memory/CPU pressure"
+        command: "kubectl describe node {{ node_name }} | grep -A5 Conditions"
+      - action: scale_up
+        description: "If HPA is at max replicas, temporarily increase maxReplicas"
+        command: "kubectl patch hpa {{ deployment }} -n {{ namespace }} -p '{\"spec\":{\"maxReplicas\":{{ new_max }}}}'"
+      - action: notify
+        description: "Alert #sre-oncall with findings and remediation taken"
+        channel: "#sre-oncall"
+    auto_remediate: true
+    escalate_after_minutes: 15
+
+  - id: RB-002
+    name: Pod CrashLoopBackOff
+    trigger:
+      alert_name: KubernetesPodCrashLooping
+      condition: "restart_count > 5 in last 10m"
+      severity: P2
+    steps:
+      - action: get_logs
+        description: "Capture last 200 lines of logs from the crashing container"
+        command: "kubectl logs {{ pod_name }} -n {{ namespace }} --previous --tail=200"
+      - action: describe_pod
+        description: "Check events for OOMKilled, ImagePullBackOff, or config errors"
+        command: "kubectl describe pod {{ pod_name }} -n {{ namespace }}"
+      - action: check_configmap
+        description: "Validate the ConfigMap/Secret referenced by the pod"
+        command: "kubectl get configmap {{ configmap_name }} -n {{ namespace }} -o yaml"
+      - action: rollback
+        description: "If recent deployment caused crash, roll back to previous revision"
+        command: "kubectl rollout undo deployment/{{ deployment }} -n {{ namespace }}"
+      - action: verify_rollback
+        description: "Confirm rollout status after rollback"
+        command: "kubectl rollout status deployment/{{ deployment }} -n {{ namespace }}"
+      - action: notify
+        channel: "#sre-oncall"
+    auto_remediate: true
+    escalate_after_minutes: 10
+
+  - id: RB-003
+    name: High Error Rate — Payment Service
+    trigger:
+      alert_name: PaymentServiceErrorRateHigh
+      condition: "error_rate > 5% for 2m"
+      severity: P1
+    steps:
+      - action: check_dependencies
+        description: "Verify downstream dependencies (DB, cache, payment gateway) are healthy"
+        command: "kubectl exec -n {{ namespace }} {{ pod }} -- curl -s http://healthcheck-svc/dependencies"
+      - action: check_recent_deployments
+        description: "List deployments in the last 30 minutes"
+        command: "kubectl rollout history deployment -n {{ namespace }}"
+      - action: increase_replicas
+        description: "Scale up payment-service to absorb traffic spikes"
+        command: "kubectl scale deployment payment-service -n {{ namespace }} --replicas={{ scale_to }}"
+      - action: enable_circuit_breaker
+        description: "Toggle circuit-breaker flag in ConfigMap if error rate > 20%"
+        command: "kubectl patch configmap feature-flags -n {{ namespace }} -p '{\"data\":{\"circuit_breaker_enabled\":\"true\"}}'"
+      - action: page_oncall
+        description: "Immediately page on-call engineer for P1"
+        channel: "#incident-p1"
+        pagerduty: true
+    auto_remediate: false
+    escalate_after_minutes: 5
+
+  - id: RB-004
+    name: Observability Stack Degraded — Prometheus Scrape Failures
+    trigger:
+      alert_name: PrometheusTargetScrapeFailures
+      condition: "scrape_failure_pct > 10% for 5m"
+      severity: P3
+    steps:
+      - action: check_prometheus_targets
+        description: "List all Prometheus targets and their health status"
+        command: "curl -s http://prometheus:9090/api/v1/targets | jq '.data.activeTargets[] | select(.health==\"down\")'"
+      - action: restart_exporter
+        description: "Restart the failing metrics exporter pod"
+        command: "kubectl rollout restart deployment/{{ exporter_name }} -n monitoring"
+      - action: verify_metrics
+        description: "Confirm metrics are flowing after restart"
+        command: "curl -s 'http://prometheus:9090/api/v1/query?query=up' | jq '.data.result[].value[1]'"
+      - action: notify
+        channel: "#observability"
+    auto_remediate: true
+    escalate_after_minutes: 20
+
+  - id: RB-005
+    name: Node Not Ready
+    trigger:
+      alert_name: KubernetesNodeNotReady
+      condition: "node_ready_status == False for 5m"
+      severity: P2
+    steps:
+      - action: describe_node
+        description: "Get node conditions and recent events"
+        command: "kubectl describe node {{ node_name }}"
+      - action: drain_node
+        description: "Cordon and drain the unhealthy node to reschedule pods"
+        command: "kubectl drain {{ node_name }} --ignore-daemonsets --delete-emptydir-data --force"
+      - action: terminate_node
+        description: "Terminate the EC2 instance — ASG will replace it"
+        command: "aws ec2 terminate-instances --instance-ids {{ instance_id }}"
+      - action: verify_replacement
+        description: "Wait for new node to join the cluster"
+        command: "kubectl wait --for=condition=Ready node -l eks.amazonaws.com/nodegroup={{ nodegroup }} --timeout=300s"
+      - action: notify
+        channel: "#sre-oncall"
+    auto_remediate: true
+    escalate_after_minutes: 15
+
+metadata:
+  created_by: "Ram Gopal Reddy Basireddy"
+  repo: "forter-sre-platform-poc"
+  last_updated: "2026-03-28"
+  runbook_count: 5

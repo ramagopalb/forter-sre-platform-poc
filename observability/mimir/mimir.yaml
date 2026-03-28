@@ -1,0 +1,54 @@
+---
+# Mimir Configuration — Forter SRE Platform POC
+# Long-term metrics storage replacing ELK for Prometheus metrics.
+
+mimir:
+  image:
+    repository: grafana/mimir
+    tag: "2.11.0"
+    pullPolicy: IfNotPresent
+
+  replicaCount: 3
+
+  resources:
+    requests:
+      cpu: "500m"
+      memory: "1Gi"
+    limits:
+      cpu: "2000m"
+      memory: "4Gi"
+
+  storage:
+    backend: s3
+    s3:
+      bucket_name: forter-mimir-metrics
+      region: eu-west-2
+
+  limits:
+    ingestion_rate: 100000
+    ingestion_burst_size: 200000
+    max_global_series_per_user: 1500000
+    compactor_blocks_retention_period: "1y"
+
+  ingester:
+    ring:
+      replication_factor: 3
+
+  ruler:
+    enable_api: true
+
+  slo_recording_rules:
+    enabled: true
+    windows:
+      - "1h"
+      - "6h"
+      - "1d"
+      - "7d"
+      - "30d"
+
+serviceMonitor:
+  enabled: true
+  namespace: monitoring
+  labels:
+    app: mimir
+    component: long-term-storage

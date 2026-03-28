@@ -1,0 +1,127 @@
+---
+# Helm Chart Values — Forter SRE Platform POC
+# Umbrella chart values for the full observability + platform stack.
+
+global:
+  clusterName: forter-prod-eks
+  region: eu-west-2
+  environment: production
+  imageRegistry: ""
+
+# --- Prometheus ---
+prometheus:
+  enabled: true
+  replicaCount: 2
+  retention: "15d"
+  retentionSize: "50GB"
+  resources:
+    requests:
+      cpu: "500m"
+      memory: "2Gi"
+    limits:
+      cpu: "2"
+      memory: "8Gi"
+  serviceMonitorSelectorNilUsesHelmValues: false
+  additionalScrapeConfigs: []
+
+# --- Grafana ---
+grafana:
+  enabled: true
+  replicaCount: 2
+  adminPassword: ""  # injected via secret
+  datasources:
+    - name: Prometheus
+      type: prometheus
+      url: http://prometheus-server:9090
+    - name: Mimir
+      type: prometheus
+      url: http://mimir:9009/prometheus
+    - name: Loki
+      type: loki
+      url: http://loki:3100
+  dashboardProviders:
+    dashboardproviders.yaml:
+      apiVersion: 1
+      providers:
+        - name: forter-sre
+          folder: "Forter SRE"
+          type: file
+          options:
+            path: /var/lib/grafana/dashboards/forter-sre
+
+# --- Loki ---
+loki:
+  enabled: true
+  replicaCount: 3
+  storage:
+    type: s3
+    s3:
+      bucketnames: forter-loki-logs
+      region: eu-west-2
+  limits_config:
+    retention_period: 90d
+    ingestion_rate_mb: 64
+    ingestion_burst_size_mb: 128
+
+# --- Mimir ---
+mimir:
+  enabled: true
+  replicaCount: 3
+  storage:
+    s3:
+      bucket_name: forter-mimir-metrics
+      region: eu-west-2
+
+# --- OpenTelemetry Collector ---
+opentelemetry-collector:
+  enabled: true
+  mode: daemonset
+  image:
+    repository: otel/opentelemetry-collector-contrib
+    tag: "0.96.0"
+  config:
+    exporters:
+      prometheusremotewrite:
+        endpoint: http://mimir:9009/api/v1/push
+      loki:
+        endpoint: http://loki:3100/loki/api/v1/push
+
+# --- SRE Tools ---
+sre-tools:
+  slo-calculator:
+    enabled: true
+    schedule: "*/5 * * * *"   # evaluate every 5 minutes
+  mttr-dashboard:
+    enabled: true
+    port: 8080
+  runbook-automation:
+    enabled: true
+    webhookPort: 9090
+
+# --- Ingress ---
+ingress:
+  enabled: true
+  className: nginx
+  annotations:
+    nginx.ingress.kubernetes.io/rewrite-target: /
+  hosts:
+    - host: grafana.forter-sre.internal
+      paths: ["/"]
+    - host: prometheus.forter-sre.internal
+      paths: ["/"]
+
+# --- Node Affinity ---
+nodeSelector:
+  kubernetes.io/os: linux
+
+tolerations: []
+
+affinity:
+  podAntiAffinity:
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          topologyKey: kubernetes.io/hostname
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/part-of: forter-sre-platform
